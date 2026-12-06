@@ -1,5 +1,4 @@
 import {
-  DEFAULT_ANTIGRAVITY_CLIENT_PROFILE,
   normalizeAntigravityClientProfile,
   type AntigravityClientProfile,
 } from "@/shared/constants/antigravityClientProfile";
@@ -32,7 +31,7 @@ const ABSENT_CONTENT_IDENTITY_HEADERS = [
 
 export function requiresAntigravityCliProfile(model?: string | null): boolean {
   if (typeof model !== "string" || !model.trim()) return false;
-  return /gemini-4-(?:carbon|argon)|(?:^|\/)(?:4-carbon|4-argon|gemini-4(?:-(?:high|medium|low))?)$/i.test(
+  return /gemini-4-(?:carbon|argon|hydrogen|neon)|gemini-pro-orchestrator|(?:^|\/)(?:4-(?:carbon|argon|neon)|orchestrator-neon|gemini-4(?:-(?:high|medium|low))?)$/i.test(
     model.trim()
   );
 }

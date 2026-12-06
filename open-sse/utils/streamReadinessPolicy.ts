@@ -18,7 +18,6 @@ export type StreamReadinessPolicyResult = {
   reasons: string[];
 };
 
-const DEFAULT_MAX_TIMEOUT_MS = 180_000;
 const LARGE_ITEM_THRESHOLD = 150;
 const VERY_LARGE_ITEM_THRESHOLD = 400;
 const TOOL_HEAVY_THRESHOLD = 15;
@@ -147,9 +146,10 @@ export function resolveStreamReadinessTimeout(
   const extendedThinking = isExtendedThinkingModel(input.model, input.body);
 
   const isZunef = isClaudeFormatReasoningProvider(input.provider) || /zunef/i.test(String(input.model || ""));
+  const isOrchestratorModel = /orchestrator|gemini-4-neon-xhigh/i.test(String(input.model || ""));
   const isOpusModel = /opus/i.test(String(input.model || ""));
-  const isSonnetOrHeavy = /sonnet|fable|argon|gpt-5/i.test(String(input.model || ""));
-  const defaultMaxTimeout = isZunef ? 120_000 : (isOpusModel ? 90_000 : (isSonnetOrHeavy ? 60_000 : 35_000));
+  const isSonnetOrHeavy = /sonnet|fable|argon|neon|gpt-5/i.test(String(input.model || ""));
+  const defaultMaxTimeout = isOrchestratorModel ? 240_000 : (isZunef ? 120_000 : (isOpusModel ? 90_000 : (isSonnetOrHeavy ? 60_000 : 35_000)));
   const maxTimeoutMs = input.maxTimeoutMs != null ? Math.max(baseTimeoutMs, input.maxTimeoutMs) : defaultMaxTimeout;
   const reasons: string[] = [];
   let timeoutMs = baseTimeoutMs;
