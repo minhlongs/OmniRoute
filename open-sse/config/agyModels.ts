@@ -12,6 +12,53 @@
 // they are not chat-callable.
 
 export const AGY_PUBLIC_MODELS = Object.freeze([
+  // Gemini 4 Neon tiers (native CLI >= 1.5.9)
+  {
+    id: "gemini-4-neon-xhigh",
+    name: "Gemini 4 Neon (XHigh)",
+    contextLength: 1048576,
+    maxOutputTokens: 262144,
+    supportsReasoning: true,
+    supportsVision: true,
+    toolCalling: true,
+  },
+  {
+    id: "gemini-4-neon-high",
+    name: "Gemini 4 Neon (High)",
+    contextLength: 1048576,
+    maxOutputTokens: 262144,
+    supportsReasoning: true,
+    supportsVision: true,
+    toolCalling: true,
+  },
+  {
+    id: "gemini-4-neon-medium",
+    name: "Gemini 4 Neon (Medium)",
+    contextLength: 1048576,
+    maxOutputTokens: 262144,
+    supportsReasoning: true,
+    supportsVision: true,
+    toolCalling: true,
+  },
+  {
+    id: "gemini-4-neon-low",
+    name: "Gemini 4 Neon (Low)",
+    contextLength: 1048576,
+    maxOutputTokens: 262144,
+    supportsReasoning: true,
+    supportsVision: true,
+    toolCalling: true,
+  },
+  // Orchestrator (Neon) (CLI >= 1.5.9, the successor to Carbon)
+  {
+    id: "gemini-pro-orchestrator-neon",
+    name: "Orchestrator (Neon)",
+    contextLength: 1048576,
+    maxOutputTokens: 262144,
+    supportsReasoning: true,
+    supportsVision: true,
+    toolCalling: true,
+  },
   // Gemini 4 Carbon tiers (CLI >= 1.5.5 on daily-cloudcode-pa)
   {
     id: "gemini-4-carbon-high",

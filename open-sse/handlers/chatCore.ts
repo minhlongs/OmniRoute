@@ -5584,22 +5584,27 @@ export async function handleChatCore({
     Boolean(
       provider && (provider.startsWith("anthropic-compatible") || provider.includes("zunef"))
     ) || /zunef/i.test(String(model || ""));
+  const isOrchestratorModel = /orchestrator|gemini-4-neon-xhigh/i.test(String(model || ""));
   const isOpusModel = /opus/i.test(String(model || ""));
-  const isSonnetOrHeavy = /sonnet|fable|argon|gpt-5/i.test(String(model || ""));
-  const targetReadinessCapMs = isZunef
-    ? 230_000
-    : isOpusModel
-      ? 90_000
-      : isSonnetOrHeavy
-        ? 60_000
-        : 35_000;
+  const isSonnetOrHeavy = /sonnet|fable|argon|neon|gpt-5/i.test(String(model || ""));
+  const targetReadinessCapMs = isOrchestratorModel
+    ? 240_000
+    : isZunef
+      ? 230_000
+      : isOpusModel
+        ? 90_000
+        : isSonnetOrHeavy
+          ? 60_000
+          : 35_000;
   const effectiveBaseTimeoutMs = isZunef
     ? 60_000
-    : isOpusModel
-      ? 40_000
-      : isSonnetOrHeavy
-        ? 25_000
-        : 15_000;
+    : isOrchestratorModel
+      ? 90_000
+      : isOpusModel
+        ? 40_000
+        : isSonnetOrHeavy
+          ? 25_000
+          : 15_000;
   const effectiveReadinessMaxTimeoutMs = targetReadinessCapMs;
 
   const streamReadinessPolicy = resolveStreamReadinessTimeout({

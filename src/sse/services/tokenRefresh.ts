@@ -2,7 +2,11 @@
 import * as log from "../utils/logger";
 import { updateProviderConnection } from "@/lib/db/providers";
 import { resolveProxyForConnection } from "@/lib/db/settings";
-import { resolveProxyForProvider } from "@/lib/db/proxies";
+import {
+  hasBlockingProxyAssignment,
+  hasBlockingProxyAssignmentForProvider,
+  resolveProxyForProvider,
+} from "@/lib/db/proxies";
 import {
   TOKEN_EXPIRY_BUFFER_MS as BUFFER_MS,
   getRefreshLeadMs as _getRefreshLeadMs,
@@ -36,15 +40,73 @@ export function __getBackgroundRefreshInFlightCountForTest(): number {
   return inFlightBackgroundRefreshes.size;
 }
 
-async function resolveProxyForCredentials(provider: string, credentials?: any) {
-  if (credentials?.connectionId) {
-    const resolved = await resolveProxyForConnection(credentials.connectionId);
-    if (resolved?.proxy) {
-      return resolved.proxy;
-    }
+export function decideTokenRefreshProxyFailure(
+  err: unknown,
+  env: { PROXY_FAIL_OPEN?: string } = process.env
+): null {
+  if ((env.PROXY_FAIL_OPEN ?? "").trim().toLowerCase() === "true") {
+    log.warn(
+      "PROXY",
+      `OAuth token refresh proxy resolution failed — PROXY_FAIL_OPEN=true, falling back to DIRECT: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+    return null;
   }
+  throw err instanceof Error ? err : new Error(String(err));
+}
 
-  return resolveProxyForProvider(provider);
+export async function resolveProxyForCredentials(
+  provider: string,
+  credentials?: any,
+  env: { PROXY_FAIL_OPEN?: string } = process.env
+) {
+  try {
+    if (credentials?.connectionId) {
+      const resolved = await resolveProxyForConnection(
+        credentials.connectionId,
+        credentials.apiKeyId,
+        provider
+      );
+      if (resolved?.proxy) {
+        return resolved.proxy;
+      }
+      if (hasBlockingProxyAssignment(credentials.connectionId, provider)) {
+        return decideTokenRefreshProxyFailure(
+          Object.assign(
+            new Error(
+              "PROXY_ASSIGNED_UNAVAILABLE: assigned proxy is inactive/unreachable; refusing to refresh OAuth token on a direct connection"
+            ),
+            { code: "PROXY_ASSIGNED_UNAVAILABLE" }
+          ),
+          env
+        );
+      }
+      // resolveProxyForConnection already evaluates account/key/provider/combo/global
+      // and honors per-connection proxy_enabled=0 ("direct"), so never fall through
+      // to provider/global lookup when connectionId is present.
+      return null;
+    }
+
+    const providerProxy = await resolveProxyForProvider(provider);
+    if (providerProxy) {
+      return providerProxy;
+    }
+    if (hasBlockingProxyAssignmentForProvider(provider)) {
+      return decideTokenRefreshProxyFailure(
+        Object.assign(
+          new Error(
+            "PROXY_ASSIGNED_UNAVAILABLE: provider proxy is inactive/unreachable; refusing to refresh OAuth token on a direct connection"
+          ),
+          { code: "PROXY_ASSIGNED_UNAVAILABLE" }
+        ),
+        env
+      );
+    }
+    return null;
+  } catch (proxyErr) {
+    return decideTokenRefreshProxyFailure(proxyErr, env);
+  }
 }
 
 export const refreshAccessToken = async (
