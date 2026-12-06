@@ -65,7 +65,7 @@ export async function resolveProxyForCredentials(
     if (credentials?.connectionId) {
       const resolved = await resolveProxyForConnection(
         credentials.connectionId,
-        undefined,
+        credentials.apiKeyId,
         provider
       );
       if (resolved?.proxy) {
@@ -82,6 +82,10 @@ export async function resolveProxyForCredentials(
           env
         );
       }
+      // resolveProxyForConnection already evaluates account/key/provider/combo/global
+      // and honors per-connection proxy_enabled=0 ("direct"), so never fall through
+      // to provider/global lookup when connectionId is present.
+      return null;
     }
 
     const providerProxy = await resolveProxyForProvider(provider);

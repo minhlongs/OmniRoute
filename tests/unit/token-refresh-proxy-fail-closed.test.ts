@@ -161,3 +161,40 @@ test("allows direct OAuth refresh when no proxy is assigned or proxy_enabled=0",
     null
   );
 });
+
+test("proxy_enabled=0 stays direct and never falls through to alive or dead provider/global proxies", async () => {
+  await resetStorage();
+  const connOptOut = await createAgyConnection();
+  const db = core.getDbInstance();
+  db.prepare("UPDATE provider_connections SET proxy_enabled = 0 WHERE id = ?").run(connOptOut.id);
+
+  const aliveProv = await proxiesDb.createProxy({
+    name: "Alive Provider Proxy",
+    type: "http",
+    host: "127.0.0.1",
+    port: 18086,
+  });
+  const aliveGlobal = await proxiesDb.createProxy({
+    name: "Alive Global Proxy",
+    type: "http",
+    host: "127.0.0.1",
+    port: 18087,
+  });
+  await proxiesDb.assignProxyToScope("provider", "agy", aliveProv!.id);
+  await proxiesDb.assignProxyToScope("global", null, aliveGlobal!.id);
+
+  assert.equal(
+    await tokenRefresh.resolveProxyForCredentials("agy", { connectionId: connOptOut.id }, {}),
+    null,
+    "proxy_enabled=0 must stay direct even when alive provider/global proxies exist"
+  );
+
+  await proxiesDb.updateProxy(aliveProv!.id, { status: "inactive" });
+  await proxiesDb.updateProxy(aliveGlobal!.id, { status: "inactive" });
+
+  assert.equal(
+    await tokenRefresh.resolveProxyForCredentials("agy", { connectionId: connOptOut.id }, {}),
+    null,
+    "proxy_enabled=0 must stay direct and not fail closed on dead provider/global proxies"
+  );
+});

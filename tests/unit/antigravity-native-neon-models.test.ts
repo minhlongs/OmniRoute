@@ -11,6 +11,7 @@ import {
   getAntigravityClientProfile,
   requiresAntigravityCliProfile,
 } from "../../open-sse/services/antigravityClientProfile.ts";
+import { resolveStreamReadinessTimeout } from "../../open-sse/utils/streamReadinessPolicy.ts";
 import { getModelSpec } from "../../src/shared/constants/modelSpecs.ts";
 
 const NATIVE_NEON_TIER_IDS = [
@@ -51,7 +52,7 @@ test("resolveAntigravityModelId preserves native gemini-4-neon tiers and separat
   );
 });
 
-test("requiresAntigravityCliProfile forces cli profile for all native Neon models", () => {
+test("requiresAntigravityCliProfile forces cli profile for Neon and preserves non-CLI models", () => {
   for (const id of [...ALL_NATIVE_NEON_IDS, "4-neon", "orchestrator-neon"]) {
     assert.equal(requiresAntigravityCliProfile(id), true, `expected cli profile for ${id}`);
     assert.equal(requiresAntigravityCliProfile(`agy/${id}`), true, `expected cli for agy/${id}`);
@@ -60,6 +61,10 @@ test("requiresAntigravityCliProfile forces cli profile for all native Neon model
       true,
       `expected cli for antigravity/${id}`
     );
+  }
+
+  for (const ideModel of ["claude-sonnet-4-6", "claude-opus-4-6-thinking", "gemini-3.8-flash-high"]) {
+    assert.equal(requiresAntigravityCliProfile(ideModel), false, `unexpected cli for ${ideModel}`);
   }
 
   assert.equal(
@@ -77,5 +82,33 @@ test("MODEL_SPECS registers Neon cap and positive minThinkingBudget for all 5 na
     assert.ok(spec, `missing MODEL_SPECS for ${id}`);
     assert.equal(spec.thinkingBudgetCap, 8192);
     assert.ok((spec.minThinkingBudget ?? 0) > 0, `expected positive minThinkingBudget for ${id}`);
+  }
+});
+
+test("resolveStreamReadinessTimeout assigns 240s cap for orchestrator/xhigh and 60s cap for Neon tiers", () => {
+  const xhigh = resolveStreamReadinessTimeout({
+    baseTimeoutMs: 90_000,
+    provider: "agy",
+    model: "gemini-4-neon-xhigh",
+    body: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+  });
+  assert.equal(xhigh.maxTimeoutMs, 240_000);
+
+  const orch = resolveStreamReadinessTimeout({
+    baseTimeoutMs: 90_000,
+    provider: "agy",
+    model: "gemini-pro-orchestrator-neon",
+    body: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+  });
+  assert.equal(orch.maxTimeoutMs, 240_000);
+
+  for (const tier of ["gemini-4-neon-high", "gemini-4-neon-medium"]) {
+    const res = resolveStreamReadinessTimeout({
+      baseTimeoutMs: 25_000,
+      provider: "agy",
+      model: tier,
+      body: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+    });
+    assert.equal(res.maxTimeoutMs, 60_000, `expected 60_000 cap for ${tier}`);
   }
 });
