@@ -13,7 +13,8 @@
 
 import { getProviderConnections, updateProviderConnection } from "@/lib/db/providers";
 import { getCachedProviderConnectionById } from "@/lib/db/readCache";
-import { getSettings, resolveProxyForConnection } from "@/lib/db/settings";
+import { getSettings } from "@/lib/db/settings";
+import { resolveConnectionProxyFailClosed } from "@/lib/proxies/failClosedResolution";
 import {
   getAccessToken,
   getDeprecationNotice,
@@ -58,6 +59,19 @@ export function extractResolvedProxyConfig(resolvedProxy: unknown) {
   }
 
   return resolvedProxy ?? null;
+}
+
+export async function resolveHealthCheckProxy(
+  connectionId: string,
+  provider?: string,
+  env: { PROXY_FAIL_OPEN?: string } = process.env
+) {
+  return resolveConnectionProxyFailClosed(connectionId, {
+    provider,
+    operation: "token health-check refresh",
+    logPrefix: LOG_PREFIX,
+    env,
+  });
 }
 
 function getEffectiveTokenExpiryIso(conn: any): string | null {
@@ -286,6 +300,28 @@ export function buildTransientRefreshRetryUpdate(conn: any, now: string) {
  * Strip the refresh circuit breaker state from providerSpecificData after a
  * successful refresh, so the streak/backoff resets cleanly.
  */
+export function buildProxyUnavailableRetryUpdate(conn: any, now: string, message: string) {
+  const base = buildTransientRefreshRetryUpdate(conn, now);
+  const psd = { ...(base.providerSpecificData || {}) } as Record<string, unknown>;
+  // Do not burn EXPIRED_RETRY_MAX budget when an unavailable proxy blocked the attempt.
+  if (conn.providerSpecificData?.expiredRetry !== undefined) {
+    psd.expiredRetry = conn.providerSpecificData.expiredRetry;
+  } else {
+    delete psd.expiredRetry;
+  }
+  const update: Record<string, unknown> = {
+    ...base,
+    lastError: message,
+    lastErrorType: "proxy_unavailable",
+    lastErrorSource: "proxy",
+    errorCode: "proxy_unavailable",
+    providerSpecificData: psd,
+  };
+  delete update.expiredRetryCount;
+  delete update.expiredRetryAt;
+  return update;
+}
+
 export function clearRefreshCircuit(
   providerSpecificData: Record<string, unknown> | null | undefined
 ): Record<string, unknown> | undefined {
@@ -699,10 +735,34 @@ export async function checkConnection(conn) {
         !copilotExpiresAtMs ||
         copilotExpiresAtMs - Date.now() < TOKEN_EXPIRY_BUFFER;
 
+      if (isInRefreshBackoff(conn, Date.now())) {
+        return;
+      }
+
       let refreshedProviderSpecificData: Record<string, unknown> | null = null;
       const hideLogs = await shouldHideLogs();
-      const proxyResolution = await resolveProxyForConnection(conn.id);
-      const proxyConfig = extractResolvedProxyConfig(proxyResolution);
+      let proxyConfig: Record<string, unknown> | null = null;
+      try {
+        proxyConfig = await resolveHealthCheckProxy(conn.id, conn.provider);
+      } catch (proxyErr) {
+        const proxyMsg =
+          proxyErr instanceof Error
+            ? proxyErr.message
+            : "Health check: assigned proxy unavailable; refusing direct refresh";
+        const updateData = buildProxyUnavailableRetryUpdate(conn, now, proxyMsg);
+        try {
+          await updateProviderConnection(conn.id, updateData);
+        } catch (dbErr) {
+          logWarn(
+            `${LOG_PREFIX} ~ ${conn.provider}/${getConnectionLogLabel(conn)} DB write failed after proxy-unavailable skip` +
+              ` (${dbErr instanceof Error ? dbErr.message : String(dbErr)}); state not persisted`
+          );
+        }
+        logWarn(
+          `${LOG_PREFIX} ~ ${conn.provider}/${getConnectionLogLabel(conn)} skipped health-check refresh: ${proxyMsg}`
+        );
+        return;
+      }
       const healthCheckLog = {
         info: (tag: string, msg: string) => {
           if (!hideLogs) console.log(LOG_PREFIX, `[${tag}]`, msg);
@@ -908,8 +968,31 @@ export async function checkConnection(conn) {
   };
 
   const hideLogs = await shouldHideLogs();
-  const proxyResolution = await resolveProxyForConnection(conn.id);
-  const proxyConfig = extractResolvedProxyConfig(proxyResolution);
+  let proxyConfig: Record<string, unknown> | null = null;
+  try {
+    proxyConfig = await resolveHealthCheckProxy(conn.id, conn.provider);
+  } catch (proxyErr) {
+    const proxyErrNow = new Date().toISOString();
+    const proxyMsg =
+      proxyErr instanceof Error
+        ? proxyErr.message
+        : "Health check: assigned proxy unavailable; refusing direct refresh";
+    const updateData = buildProxyUnavailableRetryUpdate(conn, proxyErrNow, proxyMsg);
+    try {
+      await updateProviderConnection(conn.id, updateData);
+    } catch (dbErr) {
+      logWarn(
+        `${LOG_PREFIX} ~ ${conn.provider}/${getConnectionLogLabel(conn)} DB write failed after proxy-unavailable skip` +
+          ` (${dbErr instanceof Error ? dbErr.message : String(dbErr)}); state not persisted`
+      );
+    }
+    logWarn(
+      `${LOG_PREFIX} ~ ${conn.provider}/${getConnectionLogLabel(conn)} skipped refresh (${
+        proxyErr instanceof Error ? proxyErr.message : String(proxyErr)
+      })`
+    );
+    return;
+  }
 
   const healthCheckLog = {
     info: (tag: string, msg: string) => {

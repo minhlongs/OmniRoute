@@ -1,3 +1,7 @@
+import {
+  runWithDirectFetchContext,
+  runWithProxyContext,
+} from "@omniroute/open-sse/utils/proxyFetch.ts";
 import { SAFE_OUTBOUND_FETCH_PRESETS, safeOutboundFetch } from "@/shared/network/safeOutboundFetch";
 import { getProviderOutboundGuard } from "@/shared/network/outboundUrlGuardPolicy";
 import {
@@ -163,8 +167,13 @@ export async function fetchAntigravityDiscoveryModelsCached(
   if (inflight) return inflight;
 
   const promise = (async () => {
-    await resolveAntigravityClientVersion(profile);
-    const discovered = await ensureAntigravityProjectAssigned(accessToken, fetch, profile);
+    const runWithDiscoveryProxy = <T>(fn: () => Promise<T>): Promise<T> =>
+      proxy ? runWithProxyContext(proxy as any, fn) : runWithDirectFetchContext(fn);
+
+    const discovered = await runWithDiscoveryProxy(async () => {
+      await resolveAntigravityClientVersion(profile);
+      return ensureAntigravityProjectAssigned(accessToken, fetch, profile);
+    });
     if (discovered) {
       // #8491: persist the recovered id so it survives the next token refresh
       // or process restart instead of being silently rediscovered every time.
