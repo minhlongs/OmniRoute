@@ -12,7 +12,10 @@ import { getStaticModelsForProvider } from "@/lib/providers/staticModels";
 import { providerUsesCuratedModelsOnly } from "@/lib/providers/modelListingCapability";
 import { mergeModelsWithCustomPrecedence } from "@/lib/providers/modelMetadataPrecedence";
 import { getCachedProviderConnectionById } from "@/lib/db/readCache";
-import { resolveProxyForProvider } from "@/lib/db/proxies";
+import {
+  PROXY_ASSIGNED_UNAVAILABLE_CODE,
+  resolveConnectionProxyFailClosed,
+} from "@/lib/proxies/failClosedResolution";
 import {
   SAFE_OUTBOUND_FETCH_PRESETS,
   SafeOutboundFetchError,
@@ -196,8 +199,14 @@ export async function GET(
     }
     const usesCuratedModelsOnly = providerUsesCuratedModelsOnly(provider);
 
-    // Resolve proxy for this provider (provider-level → global → direct)
-    const proxy = await resolveProxyForProvider(provider);
+    const connectionId = typeof connection.id === "string" ? connection.id : id;
+
+    // Resolve per-connection proxy (account → key → provider → global → direct) and fail closed
+    const proxy = await resolveConnectionProxyFailClosed(connectionId, {
+      provider,
+      operation: "model discovery",
+      logPrefix: "[models]",
+    });
 
     // #6247 — user-added custom models live in key_value namespace
     // `customModels`. Merge them with explicit custom metadata taking precedence
@@ -242,7 +251,6 @@ export async function GET(
       return NextResponse.json(payload, statusConfig);
     };
 
-    const connectionId = typeof connection.id === "string" ? connection.id : id;
     const apiKey = typeof connection.apiKey === "string" ? connection.apiKey : "";
     const accessToken = typeof connection.accessToken === "string" ? connection.accessToken : "";
     const autoFetchModels = isAutoFetchModelsEnabled(connection.providerSpecificData);
@@ -2413,6 +2421,24 @@ export async function GET(
 
     return buildApiDiscoveryResponse(allModels);
   } catch (error) {
+    const proxyErrCode =
+      error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+    const proxyErrStatus =
+      error && typeof error === "object" ? (error as { statusCode?: unknown }).statusCode : undefined;
+    if (
+      proxyErrCode === PROXY_ASSIGNED_UNAVAILABLE_CODE ||
+      proxyErrCode === "PROXY_UNREACHABLE" ||
+      proxyErrCode === "PROXY_FAMILY_UNAVAILABLE" ||
+      proxyErrStatus === 503
+    ) {
+      return errorResponse(
+        503,
+        error instanceof Error
+          ? error.message
+          : "Assigned proxy is unavailable; refusing direct model discovery"
+      );
+    }
+
     if (error instanceof SafeOutboundFetchError && error.code === "URL_GUARD_BLOCKED") {
       return NextResponse.json({ error: sanitizeErrorMessage(error.message) }, { status: 400 });
     }
