@@ -1,14 +1,33 @@
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
-import {
-  DEFAULT_SAFETY_SETTINGS,
-  tryParseJSON,
-  cleanJSONSchemaForAntigravity,
-} from "../helpers/geminiHelper.ts";
-import { DEFAULT_THINKING_GEMINI_SIGNATURE } from "../../config/defaultThinkingSignature.ts";
+import { DEFAULT_SAFETY_SETTINGS, cleanJSONSchemaForAntigravity } from "../helpers/geminiHelper.ts";
 import { buildGeminiTools, sanitizeGeminiToolName } from "../helpers/geminiToolsSanitizer.ts";
-import { capMaxOutputTokens, capThinkingBudget } from "../../../src/lib/modelCapabilities.ts";
+import {
+  buildGeminiThoughtSignatureKey,
+  resolveGeminiThoughtSignature,
+} from "../../services/geminiThoughtSignatureStore.ts";
+import {
+  capMaxOutputTokens,
+  capThinkingBudget,
+  getDefaultThinkingBudget,
+} from "../../../src/lib/modelCapabilities.ts";
+import { hasComboStepEffort } from "../../services/combo/comboStepEffort.ts";
 import { getModelSpec } from "../../../src/shared/constants/modelSpecs.ts";
+import {
+  buildChangedToolNameMap,
+  buildHistoricalToolResultContext,
+  mergeConsecutiveSameRoleContents,
+  type GeminiContent,
+} from "./openai-to-gemini/helpers.ts";
+
+/**
+ * Strip Anthropic's dynamic x-anthropic-billing-header from system instructions.
+ * Prevents prompt cache busts and unwanted header leakages into Gemini upstream.
+ */
+function stripAnthropicBillingHeader(text: unknown): string {
+  if (typeof text !== "string") return "";
+  return text.replace(/^x-anthropic-billing-header:[^\n]*(?:\r?\n)?/gim, "");
+}
 
 /**
  * Direct Claude → Gemini request translator.
@@ -26,9 +45,19 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
   // is scoped to the routed vertex provider only (threaded via credentials._provider).
   const provider = credentials && typeof credentials === "object" ? credentials._provider : null;
   const stripFunctionCallId = provider === "vertex" || provider === "vertex-partner";
+  // Thread the signature namespace so a thinking model's thoughtSignature (cached on the
+  // Gemini→Claude response turn under `<connectionId>:<toolUseId>`) is found and
+  // re-attached on the follow-up Claude→Gemini request. Without this, Claude Desktop
+  // combo turns hit HTTP 400 "missing thought_signature" (#8979 / #2504 parity).
+  const signatureNamespace =
+    credentials &&
+    typeof credentials === "object" &&
+    typeof credentials._signatureNamespace === "string"
+      ? credentials._signatureNamespace
+      : null;
   const result: {
     model: string;
-    contents: Array<Record<string, unknown>>;
+    contents: GeminiContent[];
     generationConfig: Record<string, unknown>;
     safetySettings: unknown;
     systemInstruction?: { role: string; parts: Array<{ text: string }> };
@@ -67,11 +96,18 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
 
   // ── System instruction ─────────────────────────────────────────
   if (body.system) {
-    let systemText;
+    let systemText: string;
     if (Array.isArray(body.system)) {
-      systemText = body.system.map((s) => s.text || "").join("\n");
+      systemText = body.system
+        .map((s) => {
+          if (typeof s === "string") return stripAnthropicBillingHeader(s);
+          const raw = s && typeof s === "object" ? (s as { text?: string }).text || "" : "";
+          return stripAnthropicBillingHeader(raw);
+        })
+        .filter(Boolean)
+        .join("\n");
     } else {
-      systemText = String(body.system);
+      systemText = stripAnthropicBillingHeader(String(body.system));
     }
     if (systemText) {
       result.systemInstruction = {
@@ -81,14 +117,30 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
     }
   }
 
-  // ── Build tool_use name lookup (for tool_result matching) ──────
-  const toolUseNames = {};
+  // ── Build tool_use name lookup + resolve thought signatures ────
+  // Standard Gemini rejects signature-less native functionCall parts with
+  // HTTP 400 (#8979). Match the OPENAI→GEMINI "context" policy (#3688): only
+  // emit native functionCall/functionResponse when a real signature is
+  // available; otherwise represent history as context text.
+  const toolUseNames: Record<string, string> = {};
+  const resolvedSignatures = new Map<string, string>();
   if (body.messages && Array.isArray(body.messages)) {
     for (const msg of body.messages) {
       if (msg.role === "assistant" && Array.isArray(msg.content)) {
         for (const block of msg.content) {
           if (block.type === "tool_use" && block.id && block.name) {
             toolUseNames[block.id] = sanitizeToolName(block.name);
+            const clientSignature =
+              (typeof block.thoughtSignature === "string" && block.thoughtSignature) ||
+              (typeof block.thought_signature === "string" && block.thought_signature) ||
+              null;
+            const resolved = resolveGeminiThoughtSignature(
+              buildGeminiThoughtSignatureKey(signatureNamespace, block.id),
+              clientSignature
+            );
+            if (typeof resolved === "string" && resolved.length > 0) {
+              resolvedSignatures.set(block.id, resolved);
+            }
           }
         }
       }
@@ -97,6 +149,9 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
 
   // ── Convert messages ───────────────────────────────────────────
   if (body.messages && Array.isArray(body.messages)) {
+    // Tool-ids whose functionCall was omitted (no stored thought_signature) so the
+    // matching tool_result becomes text instead of a Gemini-400'd functionResponse.
+    const omittedToolCallIds = new Set<string>();
     for (const msg of body.messages) {
       const parts = [];
 
@@ -114,8 +169,23 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
               }
               break;
 
-            case "tool_use":
+            case "tool_use": {
+              const signatureForToolCall = resolvedSignatures.get(block.id);
+              // Signature-less historical tool_use → omit native functionCall
+              // (context mode). Matching tool_result becomes context text below.
+              if (!signatureForToolCall) {
+                break;
+              }
+
+              // #11510: each functionCall part carries its OWN resolved
+              // thoughtSignature — a parallel (multi tool_use) turn can have a
+              // real, individually-valid signature per tool call, and Gemini
+              // 3.x rejects the request if any functionCall in the turn is
+              // missing one. Previously only the first functionCall of the
+              // message kept its signature; this dropped valid signatures for
+              // every subsequent parallel tool call in the same turn.
               parts.push({
+                ...(signatureForToolCall ? { thoughtSignature: signatureForToolCall } : {}),
                 functionCall: {
                   ...(stripFunctionCallId ? {} : { id: block.id }),
                   name: sanitizeToolName(block.name),
@@ -123,6 +193,7 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
                 },
               });
               break;
+            }
 
             case "tool_result": {
               let content = block.content;
@@ -131,17 +202,24 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
                   .map((c) => (c.type === "text" ? c.text : JSON.stringify(c)))
                   .join("\n");
               }
-              let parsedContent = tryParseJSON(content);
-              if (parsedContent === null) {
-                parsedContent = { result: content };
-              } else if (typeof parsedContent !== "object") {
-                parsedContent = { result: parsedContent };
+              const toolUseId = block.tool_use_id;
+              const name = toolUseNames[toolUseId] || "unknown";
+
+              // Signature-less history: represent as context text so Gemini 3+
+              // does not reject a native functionResponse without a matching
+              // signed functionCall (#8979 / #3688).
+              if (!resolvedSignatures.has(toolUseId)) {
+                parts.push({
+                  text: buildHistoricalToolResultContext(name, content),
+                });
+                break;
               }
+
               parts.push({
                 functionResponse: {
-                  ...(stripFunctionCallId ? {} : { id: block.tool_use_id }),
-                  name: toolUseNames[block.tool_use_id] || "unknown",
-                  response: { result: parsedContent },
+                  ...(stripFunctionCallId ? {} : { id: toolUseId }),
+                  name,
+                  response: { result: content },
                 },
               });
               break;
@@ -167,14 +245,6 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
       if (parts.length > 0) {
         // Map Claude roles to Gemini roles
         const geminiRole = msg.role === "assistant" ? "model" : "user";
-
-        // Gemini 3+ expects the signature on all functionCall parts in a tool-call
-        // batch. If there is no real signature, we don't inject a fake one because
-        // Gemini API strictly validates it and returns 400.
-        if (geminiRole === "model") {
-          // No operation needed since we no longer inject fake signatures.
-        }
-
         result.contents.push({ role: geminiRole, parts });
       }
     }
@@ -189,9 +259,56 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
   }
 
   // ── Thinking config ────────────────────────────────────────────
-  // Priority: thinking.budget_tokens (Claude native) > output_config.effort (Claude Code).
+  // Priority:
+  //   1. Explicit client `thinking: { type: "disabled" }` (protocol contract: forbid thinking blocks)
+  //   2. Combo step `reasoningEffort` override (marked via WeakSet in comboStepEffort.ts)
+  //   3. Direct/non-combo precedence: `thinking.budget_tokens` > `output_config.effort` > `thinking: { type: "adaptive" }`
+  const modelSpec = getModelSpec(model);
+  const applyMinThinkingFloor = () => {
+    const minBudget = modelSpec?.minThinkingBudget;
+    if (typeof minBudget === "number" && minBudget > 0 && modelSpec?.thinkingBudgetCap !== 0) {
+      result.generationConfig.thinkingConfig = {
+        thinkingBudget: capThinkingBudget(model, minBudget),
+        includeThoughts: false,
+      };
+    }
+  };
+  const resolveEffortBudget = (eff: string): number | undefined => {
+    if (eff === "medium" && modelSpec?.thinkingBudgetCap === 8192) {
+      return getDefaultThinkingBudget(model) || 2048;
+    }
+    const baseMap: Record<string, number> = {
+      none: 0,
+      minimal: 512,
+      low: 1024,
+      medium: 10240,
+      high: 32768,
+      auto: 32768,
+      max: 131072,
+      xhigh: 131072,
+    };
+    return baseMap[eff];
+  };
+  const comboEffortOverride =
+    hasComboStepEffort(body) && typeof body.output_config?.effort === "string"
+      ? body.output_config.effort.trim().toLowerCase()
+      : "";
   if (model.startsWith("gemma-4")) {
     // gemma-4 models returns - 400: Thinking budget is not supported for this model
+  } else if (body.thinking?.type === "disabled") {
+    // Thinking explicitly disabled: clamp always-thinking models to minThinkingBudget (hidden)
+    applyMinThinkingFloor();
+  } else if (comboEffortOverride && resolveEffortBudget(comboEffortOverride) !== undefined) {
+    const rawBudget = resolveEffortBudget(comboEffortOverride)!;
+    const budget = capThinkingBudget(model, rawBudget);
+    if (budget > 0 && modelSpec?.thinkingBudgetCap !== 0) {
+      result.generationConfig.thinkingConfig = {
+        thinkingBudget: budget,
+        includeThoughts: true,
+      };
+    } else {
+      applyMinThinkingFloor();
+    }
   } else if (body.thinking?.type === "enabled" && typeof body.thinking.budget_tokens === "number") {
     // typeof check ensures only numeric budget_tokens triggers the thinking path;
     // non-numeric values (e.g. string "auto") fall through to the effort-based path.
@@ -206,9 +323,16 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
     // as the reliable indicator (gemini-2.5-flash has supportsThinking:false
     // but thinkingBudgetCap:24576, meaning it supports thinking via budget).
     // Models not in MODEL_SPECS (thinkingBudgetCap=undefined) default to allowed.
-    if (cappedBudget > 0 || getModelSpec(model)?.thinkingBudgetCap !== 0) {
+    const effectiveEnabledBudget =
+      cappedBudget === 0 &&
+      typeof modelSpec?.minThinkingBudget === "number" &&
+      modelSpec.minThinkingBudget > 0 &&
+      modelSpec.thinkingBudgetCap !== 0
+        ? capThinkingBudget(model, modelSpec.minThinkingBudget)
+        : cappedBudget;
+    if (effectiveEnabledBudget > 0 || modelSpec?.thinkingBudgetCap !== 0) {
       result.generationConfig.thinkingConfig = {
-        thinkingBudget: cappedBudget,
+        thinkingBudget: effectiveEnabledBudget,
         // #6813: `budget_tokens: 0` on this explicit path is the client's dynamic-thinking
         // sentinel, not an off-switch — includeThoughts stays true regardless of the
         // (possibly cap-clamped) budget value. Only the reasoning_effort/output_config.effort
@@ -216,44 +340,51 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
         includeThoughts: true,
       };
     }
-  } else if (typeof body.output_config?.effort === "string") {
-    const effort = body.output_config.effort.toLowerCase();
-    const effortBudgetMap: Record<string, number> = {
-      none: 0,
-      low: 1024,
-      medium: 10240,
-      high: 32768,
-      max: 131072,
-      xhigh: 131072,
-    };
-    const rawBudget = effortBudgetMap[effort];
-    // #3842: clamp to the model's real thinking-budget cap. This path previously
-    // sent the raw value with no cap, so a Claude-Code client hitting a Flash-tier
-    // Gemini target via output_config.effort="high" sent 32768 (> 24576) → 400.
-    // capThinkingBudget narrows 32768 to e.g. gemini-2.5-flash's 24576 while leaving
-    // pro-tier (real cap 32768) untouched.
+  } else if (
+    typeof body.output_config?.effort === "string" &&
+    resolveEffortBudget(body.output_config.effort.trim().toLowerCase()) !== undefined
+  ) {
+    const effort = body.output_config.effort.trim().toLowerCase();
+    const rawBudget = resolveEffortBudget(effort);
+    // #3842: clamp to the model's real thinking-budget cap.
     const budget = rawBudget !== undefined ? capThinkingBudget(model, rawBudget) : undefined;
-    if (budget !== undefined && budget > 0) {
-      // Only send thinkingConfig if the model supports thinking via budget.
-      // Models with thinkingBudgetCap:0 (e.g. gemini-3-flash) reject
-      // thinkingConfig even for effort-based paths.
-      if (getModelSpec(model)?.thinkingBudgetCap !== 0) {
-        result.generationConfig.thinkingConfig = {
-          thinkingBudget: budget,
-          includeThoughts: true,
-        };
-      }
+    if (budget !== undefined && budget > 0 && modelSpec?.thinkingBudgetCap !== 0) {
+      result.generationConfig.thinkingConfig = {
+        thinkingBudget: budget,
+        includeThoughts: true,
+      };
+    } else if (budget !== undefined) {
+      applyMinThinkingFloor();
+    }
+  } else if (body.thinking?.type === "adaptive") {
+    if (modelSpec?.thinkingBudgetCap !== 0) {
+      const adaptiveBudget =
+        typeof modelSpec?.minThinkingBudget === "number" && modelSpec.minThinkingBudget > 0
+          ? capThinkingBudget(model, getDefaultThinkingBudget(model) || modelSpec.minThinkingBudget)
+          : undefined;
+      result.generationConfig.thinkingConfig =
+        adaptiveBudget !== undefined
+          ? { thinkingBudget: adaptiveBudget, includeThoughts: true }
+          : { includeThoughts: true };
     }
   }
+  if (!model.startsWith("gemma-4") && !result.generationConfig.thinkingConfig) {
+    applyMinThinkingFloor();
+  }
 
-  const changedToolNameMap = new Map(
-    [...toolNameMap.entries()].filter(
-      ([sanitizedName, originalName]) => sanitizedName !== originalName
-    )
-  );
-  if (changedToolNameMap.size > 0) {
+  // Gemini lowercases tool names in its functionCall responses, so identity
+  // entries (Read → Read) still need a lowercase alias ("read" → "Read") for
+  // gemini-to-claude to restore the casing Claude Code registered (#9568 parity
+  // — that fix landed on the openai-to-gemini path only).
+  const changedToolNameMap = buildChangedToolNameMap(toolNameMap);
+  if (changedToolNameMap) {
     result._toolNameMap = changedToolNameMap;
   }
+
+  // Gemini strictly rejects requests containing consecutive messages with the same role
+  // (400 INVALID_ARGUMENT: "Request contains consecutive messages with the same role").
+  // Normalize adjacent same-role messages by concatenating their parts.
+  result.contents = mergeConsecutiveSameRoleContents(result.contents);
 
   return result;
 }
